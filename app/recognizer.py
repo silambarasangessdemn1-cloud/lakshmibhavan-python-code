@@ -1,5 +1,6 @@
 import base64
 import binascii
+import gc
 import os
 from typing import List, Optional, Tuple
 import cv2
@@ -46,6 +47,16 @@ def decode_base64_image(image_b64: str, max_bytes: int) -> np.ndarray:
     h, w = image.shape[:2]
     if w < 120 or h < 120 or w > 4096 or h > 4096:
         raise ValueError(f'Image dimensions {w}x{h} outside allowed range (120..4096)')
+
+    # Cap working frame resolution to bound RAM spikes on 512 MiB containers
+    max_dim = 640
+    if max(h, w) > max_dim:
+        scale = max_dim / float(max(h, w))
+        image = cv2.resize(
+            image,
+            (max(120, int(round(w * scale))), max(120, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
 
     return image
 
@@ -99,21 +110,43 @@ class InsightFaceRecognizer:
             return
 
         try:
+            import onnxruntime as ort
             from insightface.app import FaceAnalysis
 
-            # InsightFace looks under <root>/models/<name>
-            os.makedirs(os.path.join(model_root, 'models'), exist_ok=True)
-            app = FaceAnalysis(
-                name=model_name,
-                root=model_root,
-                allowed_modules=['detection', 'recognition'],
-                providers=['CPUExecutionProvider'],
-            )
-            app.prepare(
-                ctx_id=-1,
-                det_size=(self.settings.insightface_det_size, self.settings.insightface_det_size),
-                det_thresh=0.5,
-            )
+            ort.set_default_logger_severity(3)
+            low_mem_opts = ort.SessionOptions()
+            low_mem_opts.intra_op_num_threads = 1
+            low_mem_opts.inter_op_num_threads = 1
+            low_mem_opts.enable_cpu_mem_arena = False
+            low_mem_opts.enable_mem_pattern = False
+            low_mem_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+
+            orig_session = ort.InferenceSession
+
+            def _low_mem_session(*args, **kwargs):
+                if 'sess_options' not in kwargs or kwargs['sess_options'] is None:
+                    kwargs['sess_options'] = low_mem_opts
+                return orig_session(*args, **kwargs)
+
+            ort.InferenceSession = _low_mem_session
+            try:
+                # InsightFace looks under <root>/models/<name>
+                os.makedirs(os.path.join(model_root, 'models'), exist_ok=True)
+                app = FaceAnalysis(
+                    name=model_name,
+                    root=model_root,
+                    allowed_modules=['detection', 'recognition'],
+                    providers=['CPUExecutionProvider'],
+                )
+                app.prepare(
+                    ctx_id=-1,
+                    det_size=(self.settings.insightface_det_size, self.settings.insightface_det_size),
+                    det_thresh=0.5,
+                )
+            finally:
+                ort.InferenceSession = orig_session
+                gc.collect()
+
             self.app = app
             self.model_loaded = True
             self.load_error = None

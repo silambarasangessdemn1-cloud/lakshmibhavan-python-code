@@ -10,11 +10,11 @@ class Settings(BaseSettings):
     port: int = 8000
     recognition_api_key: str = ''
 
-    # Commercially permissive AuraFace-v1 (Apache 2.0) compatible InsightFace configuration
-    insightface_model_name: str = 'auraface-v1'
+    # Lightweight InsightFace buffalo_sc ONNX configuration (fits comfortably within 512 MiB container RAM)
+    insightface_model_name: str = 'buffalo_sc'
     insightface_model_version: str = '1.0'
     insightface_model_root: str = './models'
-    insightface_det_size: int = 640
+    insightface_det_size: int = 320
 
     # Never auto-download weights unless explicitly opted in by the deployer
     allow_pretrained_auto_download: bool = False
