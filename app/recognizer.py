@@ -12,6 +12,7 @@ from app.schemas import (
     EnrollResponse,
     PassiveLivenessReport,
     QualityReport,
+    RecognizeRequest,
     RecognizeResponse,
 )
 
