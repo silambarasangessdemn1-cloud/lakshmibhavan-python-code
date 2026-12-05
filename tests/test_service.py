@@ -1,11 +1,14 @@
 import base64
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 
-from app.main import app
-from app.recognizer import match_probe_against_candidates, normalize_l2
+from app.config import Settings
+from app.main import app, recognizer
+from app.recognizer import InsightFaceRecognizer, match_probe_against_candidates, normalize_l2
 from app.schemas import CandidateEmbedding, PassiveLivenessReport, QualityReport
 
 
@@ -132,6 +135,71 @@ class RecognitionServiceTests(unittest.TestCase):
                 headers={'X-API-Key': 'wrong'},
             )
             self.assertEqual(r.status_code, 401)
+
+    def test_health_ready_and_503_when_model_unloaded(self):
+        client = TestClient(app)
+        with patch.object(recognizer, 'model_loaded', False), patch.object(
+            recognizer, 'load_error', 'Missing weights'
+        ):
+            h = client.get('/health')
+            self.assertEqual(h.status_code, 200)
+            self.assertFalse(h.json()['modelLoaded'])
+
+            ready_res = client.get('/ready')
+            self.assertEqual(ready_res.status_code, 503)
+            self.assertFalse(ready_res.json()['ready'])
+
+            payload_b64 = base64.b64encode(b'not-an-image' * 4).decode('ascii')
+            with patch('app.main.settings.recognition_api_key', ''):
+                enr = client.post(
+                    '/api/v1/enroll',
+                    json={'employeeId': 'E1', 'imageBase64': payload_b64},
+                )
+                self.assertEqual(enr.status_code, 503)
+
+                rec = client.post(
+                    '/api/v1/recognize',
+                    json={
+                        'imageBase64': payload_b64,
+                        'candidates': [{'employeeId': 'E1', 'embeddings': [make_unit_vec(1).tolist()]}],
+                    },
+                )
+                self.assertEqual(rec.status_code, 503)
+
+        with patch.object(recognizer, 'model_loaded', True), patch.object(
+            recognizer, 'embedding_dim', 512
+        ), patch.object(recognizer, 'license_verified', True), patch.object(
+            recognizer, 'load_error', None
+        ):
+            ready_ok = client.get('/ready')
+            self.assertEqual(ready_ok.status_code, 200)
+            self.assertTrue(ready_ok.json()['ready'])
+
+    def test_model_path_and_license_guards(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Missing directory reports only single MODEL_PATH
+            missing_dir = os.path.join(tmpdir, 'auraface-v1')
+            r1 = InsightFaceRecognizer(Settings(model_path=missing_dir))
+            r1.startup_load()
+            self.assertFalse(r1.model_loaded)
+            self.assertIn(os.path.abspath(missing_dir), r1.load_error or '')
+            self.assertNotIn('/models/models/', r1.load_error or '')
+
+            # Rejects buffalo_s / buffalo_l pack fallback
+            r2 = InsightFaceRecognizer(Settings(model_path=missing_dir, insightface_model_name='buffalo_s'))
+            r2.startup_load()
+            self.assertFalse(r2.model_loaded)
+            self.assertIn('disallowed', (r2.load_error or '').lower())
+
+            # Rejects missing Apache-2.0 LICENSE.md
+            os.makedirs(missing_dir, exist_ok=True)
+            for fname in ('scrfd_10g_bnkps.onnx', 'glintr100.onnx'):
+                with open(os.path.join(missing_dir, fname), 'wb') as f:
+                    f.write(b'placeholder')
+            r3 = InsightFaceRecognizer(Settings(model_path=missing_dir))
+            r3.startup_load()
+            self.assertFalse(r3.model_loaded)
+            self.assertIn('LICENSE.md', r3.load_error or '')
 
 
 if __name__ == '__main__':

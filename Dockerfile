@@ -4,8 +4,6 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    ca-certificates \
-    curl \
     libglib2.0-0 \
     libgomp1 \
     libgl1 \
@@ -19,18 +17,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV OMP_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
-    ORT_DISABLE_ALL_LOGS=1
+    ORT_DISABLE_ALL_LOGS=1 \
+    MODEL_PATH=/app/models/auraface-v1 \
+    INSIGHTFACE_MODEL_NAME=auraface-v1 \
+    ALLOW_PRETRAINED_AUTO_DOWNLOAD=false
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Bundle lightweight InsightFace buffalo_sc ONNX weights (~16 MB total for 512 MiB Render tier)
-RUN mkdir -p /app/models/models/buffalo_sc \
-    && curl -fsSL --retry 3 --retry-delay 2 -o /app/models/models/buffalo_sc/det_500m.onnx https://huggingface.co/deepghs/insightface/resolve/main/buffalo_s/det_500m.onnx \
-    && curl -fsSL --retry 3 --retry-delay 2 -o /app/models/models/buffalo_sc/w600k_mbf.onnx https://huggingface.co/deepghs/insightface/resolve/main/buffalo_s/w600k_mbf.onnx \
-    && test -s /app/models/models/buffalo_sc/det_500m.onnx \
-    && test -s /app/models/models/buffalo_sc/w600k_mbf.onnx \
-    && python -c "from insightface.app import FaceAnalysis; app = FaceAnalysis(name='buffalo_sc', root='/app/models', allowed_modules=['detection', 'recognition'], providers=['CPUExecutionProvider']); app.prepare(ctx_id=-1, det_size=(320, 320)); print('buffalo_sc loaded:', list(app.models.keys()))"
+# Do NOT auto-download or bake weights during image build.
+# Supply AuraFace-v1 files via Render Persistent Disk (e.g. MODEL_PATH=/var/data/models/auraface-v1)
+# or bind mount into /app/models/auraface-v1.
+RUN mkdir -p /app/models/auraface-v1 /var/data/models/auraface-v1
 
 COPY app ./app
 

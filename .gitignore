@@ -3,5 +3,10 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
 models/
+**/models/
+*.onnx
+*.onnx.data
 .pytest_cache/

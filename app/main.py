@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
 from app.recognizer import InsightFaceRecognizer
@@ -26,12 +27,19 @@ async def lifespan(_app: FastAPI):
     recognizer.startup_load()
     if recognizer.model_loaded:
         logger.info(
-            'InsightFace recognizer initialized (%s v%s)',
+            'AuraFace model loaded successfully: model=%s v%s path=%s embeddingDim=%s license=%s',
             settings.insightface_model_name,
             settings.insightface_model_version,
+            recognizer.resolved_model_path,
+            recognizer.embedding_dim,
+            recognizer.license_summary,
         )
     else:
-        logger.warning('Recognition model not active at startup: %s', recognizer.load_error)
+        logger.error(
+            'AuraFace model failed to load from MODEL_PATH=%s: %s',
+            recognizer.resolved_model_path,
+            recognizer.load_error,
+        )
     yield
 
 
@@ -75,8 +83,29 @@ def health():
         'modelLoaded': recognizer.model_loaded,
         'modelName': settings.insightface_model_name,
         'modelVersion': settings.insightface_model_version,
+        'modelPath': recognizer.resolved_model_path,
+        'embeddingDim': recognizer.embedding_dim,
+        'licenseVerified': recognizer.license_verified,
         'error': recognizer.load_error,
     }
+
+
+@app.get('/ready')
+def ready():
+    payload = {
+        'ready': recognizer.model_loaded,
+        'status': 'ready' if recognizer.model_loaded else 'not_ready',
+        'modelLoaded': recognizer.model_loaded,
+        'modelName': settings.insightface_model_name,
+        'modelVersion': settings.insightface_model_version,
+        'modelPath': recognizer.resolved_model_path,
+        'embeddingDim': recognizer.embedding_dim,
+        'licenseVerified': recognizer.license_verified,
+        'error': recognizer.load_error,
+    }
+    if not recognizer.model_loaded:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
 
 
 @app.post(

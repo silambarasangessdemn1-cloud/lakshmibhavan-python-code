@@ -1,4 +1,3 @@
-import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -10,13 +9,16 @@ class Settings(BaseSettings):
     port: int = 8000
     recognition_api_key: str = ''
 
-    # Lightweight InsightFace buffalo_sc ONNX configuration (fits comfortably within 512 MiB container RAM)
-    insightface_model_name: str = 'buffalo_sc'
+    # Direct filesystem directory containing AuraFace-v1 ONNX weights & LICENSE.md
+    # Locally: ./models/auraface-v1  |  Render Persistent Disk: /var/data/models/auraface-v1
+    model_path: str = './models/auraface-v1'
+    insightface_model_name: str = 'auraface-v1'
     insightface_model_version: str = '1.0'
-    insightface_model_root: str = './models'
-    insightface_det_size: int = 320
+    insightface_det_size: int = 640
+    expected_embedding_dim: int = 512
+    require_commercial_license: bool = True
 
-    # Never auto-download weights unless explicitly opted in by the deployer
+    # Never download weights automatically
     allow_pretrained_auto_download: bool = False
 
     # Cosine similarity threshold & separation margin (calibrated on L2-normalized 512-D embeddings)
