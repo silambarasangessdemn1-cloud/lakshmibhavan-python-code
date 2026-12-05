@@ -29,11 +29,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && pip check
 
-# Create target mount points cleanly without auto-downloading weights or creating placeholder files.
-# On Render, attach a Persistent Disk at /var/data/models, set MODEL_PATH=/var/data/models/auraface-v1,
-# and place verified glintr100.onnx, face_landmarker.task, and LICENSE.md inside it.
-RUN mkdir -p /app/models/auraface-v1 /var/data/models/auraface-v1 /tmp/matplotlib \
-    && chmod 755 /app/models /app/models/auraface-v1 /var/data/models /var/data/models/auraface-v1
+# Supports BOTH deployment modes at the same canonical directory (/app/models/auraface-v1):
+# 1. Docker image model inclusion: if ./models/auraface-v1/* is staged locally before `docker build`, COPY includes it.
+# 2. Render Persistent Disk mounting: mount disk at /app/models (or custom MODEL_PATH) without auto-downloading weights.
+COPY models /app/models
+RUN mkdir -p /app/models/auraface-v1 /tmp/matplotlib \
+    && chmod -R 755 /app/models
 
 COPY app ./app
 

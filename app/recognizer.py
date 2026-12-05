@@ -146,6 +146,9 @@ class InsightFaceRecognizer:
         rec_path = os.path.join(model_dir, REQUIRED_AURAFACE_RECOGNITION_FILE)
         self.model_file_exists = os.path.isfile(rec_path)
         self.model_file_readable = self.model_file_exists and os.access(rec_path, os.R_OK)
+        self.detector_file_exists = os.path.isfile(detector_path)
+        self.detector_file_readable = self.detector_file_exists and os.access(detector_path, os.R_OK)
+
         if not self.model_file_exists or os.path.getsize(rec_path) == 0:
             raise FileNotFoundError(
                 f'Missing required AuraFace recognition model "{REQUIRED_AURAFACE_RECOGNITION_FILE}" '
@@ -156,8 +159,6 @@ class InsightFaceRecognizer:
                 f'AuraFace recognition model "{rec_path}" exists but is not readable.'
             )
 
-        self.detector_file_exists = os.path.isfile(detector_path)
-        self.detector_file_readable = self.detector_file_exists and os.access(detector_path, os.R_OK)
         if not self.detector_file_exists or os.path.getsize(detector_path) == 0:
             raise FileNotFoundError(
                 f'Missing MediaPipe FaceLandmarker model "{REQUIRED_MEDIAPIPE_DETECTOR_FILE}" at '

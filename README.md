@@ -23,8 +23,8 @@ This FastAPI microservice separates commercial-safe face detection from face rec
 ## Directory Structure (`MODEL_PATH`)
 
 ```text
-/var/data/models/                  # Render Persistent Disk Mount Path (or ./models locally)
-└── auraface-v1/                   # MODEL_PATH=/var/data/models/auraface-v1
+/app/models/                       # Render Persistent Disk Mount Path OR Docker COPY target (./models locally)
+└── auraface-v1/                   # MODEL_PATH=/app/models/auraface-v1
     ├── LICENSE.md
     ├── face_landmarker.task
     └── glintr100.onnx
@@ -37,19 +37,20 @@ This FastAPI microservice separates commercial-safe face detection from face rec
 See [render.yaml](./render.yaml):
 
 - **Plan:** `standard` (2 GB+ RAM required for `glintr100.onnx` ~261 MB + MediaPipe runtime)
-- **Persistent Disk:** Mount Path `/var/data/models` (2 GB)
+- **Persistent Disk:** Mount Path `/app/models` (2 GB)
 - **Key Environment Variables:**
   - `ENVIRONMENT=production`
-  - `MODEL_PATH=/var/data/models/auraface-v1`
+  - `MODEL_PATH=/app/models/auraface-v1`
   - `ALLOW_PRETRAINED_AUTO_DOWNLOAD=false`
   - `REQUIRE_COMMERCIAL_LICENSE=true`
   - `VERIFY_MODEL_SHA256=true`
   - `RECOGNITION_API_KEY=<matching backend FACE_RECOGNITION_API_KEY>`
-- **Upload Model Files to Persistent Disk (via Render Shell):**
-  If deploying manually without `render.yaml` Blueprint, attach a Render Disk at `/var/data/models`, set `MODEL_PATH=/var/data/models/auraface-v1`, create `/var/data/models/auraface-v1`, copy `glintr100.onnx`, `face_landmarker.task`, and `LICENSE.md` into it (never empty placeholders), and verify SHA-256 checksums before serving traffic:
+- **Upload Model Files to Persistent Disk (via Render Shell) or Include in Docker Build:**
+  - **Render Persistent Disk:** Attach a Render Disk at `/app/models`, set `MODEL_PATH=/app/models/auraface-v1`, copy `glintr100.onnx`, `face_landmarker.task`, and `LICENSE.md` into `/app/models/auraface-v1/`, and verify SHA-256 checksums:
   ```bash
-  sha256sum /var/data/models/auraface-v1/glintr100.onnx /var/data/models/auraface-v1/face_landmarker.task
+  sha256sum /app/models/auraface-v1/glintr100.onnx /app/models/auraface-v1/face_landmarker.task
   ```
+  - **Docker Image Inclusion (local/CI builds):** Place the 3 files in `face-recognition-service/models/auraface-v1/` before running `docker build`; `Dockerfile` copies `models` into `/app/models`.
 - **Probes:**
   - `GET /health`: service liveness (`200 OK`, reports `modelLoaded`, `modelExists`, `modelReadable`, `detectorExists`, `detectorReadable`, `detectorType`, `sha256Verified`, `licenseVerified`)
   - `GET /ready`: strict readiness (`200 OK` when both MediaPipe detector & AuraFace ONNX are loaded; `503` otherwise)

@@ -5,8 +5,8 @@ venv/
 .env
 .env.*
 !.env.example
-models/
-**/models/
+models/*
+!models/.gitkeep
 *.onnx
 *.onnx.data
 *.task

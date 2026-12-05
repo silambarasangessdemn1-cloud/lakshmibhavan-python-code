@@ -6,7 +6,3 @@ __pycache__
 .pytest_cache
 .env
 .env.*
-models
-*.onnx
-*.onnx.data
-*.task

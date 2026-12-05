@@ -7,13 +7,13 @@ services:
     healthCheckPath: /health
     disk:
       name: aurafacemodels
-      mountPath: /var/data/models
+      mountPath: /app/models
       sizeGB: 2
     envVars:
       - key: ENVIRONMENT
         value: production
       - key: MODEL_PATH
-        value: /var/data/models/auraface-v1
+        value: /app/models/auraface-v1
       - key: INSIGHTFACE_MODEL_NAME
         value: auraface-v1
       - key: INSIGHTFACE_MODEL_VERSION
