@@ -110,6 +110,7 @@ class InsightFaceRecognizer:
         self.model_file_readable = False
         self.detector_file_exists = False
         self.detector_file_readable = False
+        self.missing_files: List[str] = []
         self.detector: Optional[MediaPipeFaceDetector] = None
         self.rec_session = None
         self.rec_input_name: Optional[str] = None
@@ -130,9 +131,14 @@ class InsightFaceRecognizer:
             )
 
         if not os.path.isdir(model_dir):
+            self.missing_files = [
+                REQUIRED_AURAFACE_RECOGNITION_FILE,
+                REQUIRED_MEDIAPIPE_DETECTOR_FILE,
+                'LICENSE.md',
+            ]
             raise FileNotFoundError(
                 f'MODEL_PATH directory does not exist: "{model_dir}". '
-                f'Mount or place glintr100.onnx, face_landmarker.task, and LICENSE.md inside "{model_dir}".'
+                f'Missing files {self.missing_files}.'
             )
 
         present_entries = set(os.listdir(model_dir))
@@ -149,10 +155,20 @@ class InsightFaceRecognizer:
         self.detector_file_exists = os.path.isfile(detector_path)
         self.detector_file_readable = self.detector_file_exists and os.access(detector_path, os.R_OK)
 
+        missing: List[str] = []
+        if not self.model_file_exists or os.path.getsize(rec_path) == 0:
+            missing.append(REQUIRED_AURAFACE_RECOGNITION_FILE)
+        if not self.detector_file_exists or os.path.getsize(detector_path) == 0:
+            missing.append(REQUIRED_MEDIAPIPE_DETECTOR_FILE)
+        license_path = os.path.join(model_dir, 'LICENSE.md')
+        if self.settings.require_commercial_license and not os.path.isfile(license_path):
+            missing.append('LICENSE.md')
+        self.missing_files = missing
+
         if not self.model_file_exists or os.path.getsize(rec_path) == 0:
             raise FileNotFoundError(
                 f'Missing required AuraFace recognition model "{REQUIRED_AURAFACE_RECOGNITION_FILE}" '
-                f'in MODEL_PATH "{model_dir}".'
+                f'in MODEL_PATH "{model_dir}". Missing files: {missing}.'
             )
         if not self.model_file_readable:
             raise PermissionError(
@@ -162,14 +178,13 @@ class InsightFaceRecognizer:
         if not self.detector_file_exists or os.path.getsize(detector_path) == 0:
             raise FileNotFoundError(
                 f'Missing MediaPipe FaceLandmarker model "{REQUIRED_MEDIAPIPE_DETECTOR_FILE}" at '
-                f'"{detector_path}". Place face_landmarker.task in "{model_dir}" or set DETECTOR_MODEL_PATH.'
+                f'"{detector_path}" (MODEL_PATH="{model_dir}"). Missing files: {missing}.'
             )
         if not self.detector_file_readable:
             raise PermissionError(
                 f'MediaPipe detector model "{detector_path}" exists but is not readable.'
             )
 
-        license_path = os.path.join(model_dir, 'LICENSE.md')
         if os.path.isfile(license_path):
             with open(license_path, 'r', encoding='utf-8', errors='ignore') as lf:
                 license_text = lf.read(16384)
@@ -305,6 +320,7 @@ class InsightFaceRecognizer:
         self.model_file_readable = False
         self.detector_file_exists = False
         self.detector_file_readable = False
+        self.missing_files = []
         self.embedding_dim = None
 
         try:

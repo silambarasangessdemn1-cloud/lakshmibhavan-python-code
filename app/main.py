@@ -43,8 +43,9 @@ async def lifespan(_app: FastAPI):
         )
     else:
         logger.warning(
-            'Recognition readiness: NOT READY (/health returns 200 for diagnostics; /ready, /api/v1/enroll, /api/v1/recognize return HTTP 503). MODEL_PATH=%s Error: %s',
+            'Recognition readiness: NOT READY (/health returns 200; /ready, /api/v1/enroll, /api/v1/recognize return HTTP 503). configuredModelPath=%s missingFiles=%s Error: %s',
             recognizer.resolved_model_path,
+            recognizer.missing_files,
             recognizer.load_error,
         )
     yield
@@ -94,6 +95,7 @@ def _build_diagnostics_payload() -> dict:
         'detectorPath': recognizer.resolved_detector_path,
         'detectorExists': recognizer.detector_file_exists,
         'detectorReadable': recognizer.detector_file_readable,
+        'missingFiles': recognizer.missing_files,
         'detectorType': 'mediapipe_face_landmarker',
         'embeddingDim': recognizer.embedding_dim,
         'licenseVerified': recognizer.license_verified,

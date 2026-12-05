@@ -34,7 +34,12 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # 2. Render Persistent Disk mounting: mount disk at /app/models (or custom MODEL_PATH) without auto-downloading weights.
 COPY models /app/models
 RUN mkdir -p /app/models/auraface-v1 /tmp/matplotlib \
-    && chmod -R 755 /app/models
+    && chmod -R 755 /app/models \
+    && echo "=== Docker Build Diagnostics: /app/models ===" \
+    && ls -laR /app/models \
+    && if [ ! -s /app/models/auraface-v1/glintr100.onnx ]; then \
+         echo "WARNING: glintr100.onnx is missing in /app/models/auraface-v1 during build. Attach Render Persistent Disk at /app/models (MODEL_PATH=/app/models/auraface-v1) or stage weights in ./models/auraface-v1 before docker build."; \
+       fi
 
 COPY app ./app
 
