@@ -142,10 +142,14 @@ class RecognitionServiceTests(unittest.TestCase):
         client = TestClient(app)
         with patch.object(recognizer, 'model_loaded', False), patch.object(
             recognizer, 'load_error', 'Missing weights'
+        ), patch.object(recognizer, 'model_file_exists', False), patch.object(
+            recognizer, 'model_file_readable', False
         ):
             h = client.get('/health')
             self.assertEqual(h.status_code, 200)
             self.assertFalse(h.json()['modelLoaded'])
+            self.assertFalse(h.json()['modelExists'])
+            self.assertFalse(h.json()['modelReadable'])
 
             ready_res = client.get('/ready')
             self.assertEqual(ready_res.status_code, 503)

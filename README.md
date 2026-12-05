@@ -46,12 +46,12 @@ See [render.yaml](./render.yaml):
   - `VERIFY_MODEL_SHA256=true`
   - `RECOGNITION_API_KEY=<matching backend FACE_RECOGNITION_API_KEY>`
 - **Upload Model Files to Persistent Disk (via Render Shell):**
-  Verify SHA-256 checksums before starting traffic:
+  If deploying manually without `render.yaml` Blueprint, attach a Render Disk at `/var/data/models`, set `MODEL_PATH=/var/data/models/auraface-v1`, create `/var/data/models/auraface-v1`, copy `glintr100.onnx`, `face_landmarker.task`, and `LICENSE.md` into it (never empty placeholders), and verify SHA-256 checksums before serving traffic:
   ```bash
   sha256sum /var/data/models/auraface-v1/glintr100.onnx /var/data/models/auraface-v1/face_landmarker.task
   ```
 - **Probes:**
-  - `GET /health`: service liveness (`200 OK`, reports `modelLoaded`, `detectorType`, `sha256Verified`, `licenseVerified`)
+  - `GET /health`: service liveness (`200 OK`, reports `modelLoaded`, `modelExists`, `modelReadable`, `detectorExists`, `detectorReadable`, `detectorType`, `sha256Verified`, `licenseVerified`)
   - `GET /ready`: strict readiness (`200 OK` when both MediaPipe detector & AuraFace ONNX are loaded; `503` otherwise)
 
 ---

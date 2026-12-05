@@ -2,6 +2,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+# MediaPipe's opencv-contrib-python wheel links against X11/GL shared libraries
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libglib2.0-0 \
@@ -14,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsm6 \
     && rm -rf /var/lib/apt/lists/*
 
-ENV OMP_NUM_THREADS=1 \
+ENV PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
     ORT_DISABLE_ALL_LOGS=1 \
@@ -24,12 +26,14 @@ ENV OMP_NUM_THREADS=1 \
     ALLOW_PRETRAINED_AUTO_DOWNLOAD=false
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip check
 
-# Do NOT auto-download or bake weights during Docker build.
-# Supply verified Apache-2.0 files (glintr100.onnx, face_landmarker.task, LICENSE.md)
-# via Render Persistent Disk (/var/data/models/auraface-v1) or bind mount (/app/models/auraface-v1).
-RUN mkdir -p /app/models/auraface-v1 /var/data/models/auraface-v1 /tmp/matplotlib
+# Create target mount points cleanly without auto-downloading weights or creating placeholder files.
+# On Render, attach a Persistent Disk at /var/data/models, set MODEL_PATH=/var/data/models/auraface-v1,
+# and place verified glintr100.onnx, face_landmarker.task, and LICENSE.md inside it.
+RUN mkdir -p /app/models/auraface-v1 /var/data/models/auraface-v1 /tmp/matplotlib \
+    && chmod 755 /app/models /app/models/auraface-v1 /var/data/models /var/data/models/auraface-v1
 
 COPY app ./app
 

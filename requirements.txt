@@ -3,7 +3,8 @@ uvicorn[standard]>=0.32.0
 pydantic>=2.9.0
 pydantic-settings>=2.6.0
 numpy>=1.26.0
-opencv-python-headless>=4.10.0
+# MediaPipe requires opencv-contrib-python; avoid co-installing opencv-python-headless into the same cv2 tree
+opencv-contrib-python>=4.10.0
 onnxruntime>=1.19.0
 mediapipe>=0.10.14
 python-multipart>=0.0.12

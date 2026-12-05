@@ -24,10 +24,15 @@ inference_semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_inference
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    logger.info(
+        'Application startup complete: service="face-recognition-service" env=%s port=%d routes=[/health, /ready, /api/v1/enroll, /api/v1/recognize]',
+        settings.environment,
+        settings.port,
+    )
     recognizer.startup_load()
     if recognizer.model_loaded:
         logger.info(
-            'AuraFace + MediaPipe loaded successfully: model=%s v%s modelPath=%s detectorPath=%s embeddingDim=%s sha256Verified=%s license=%s',
+            'Recognition readiness: READY (model=%s v%s modelPath=%s detectorPath=%s embeddingDim=%s sha256Verified=%s license=%s)',
             settings.insightface_model_name,
             settings.insightface_model_version,
             recognizer.resolved_model_path,
@@ -37,8 +42,8 @@ async def lifespan(_app: FastAPI):
             recognizer.license_summary,
         )
     else:
-        logger.error(
-            'AuraFace model failed to load from MODEL_PATH=%s: %s',
+        logger.warning(
+            'Recognition readiness: NOT READY (/health returns 200 for diagnostics; /ready, /api/v1/enroll, /api/v1/recognize return HTTP 503). MODEL_PATH=%s Error: %s',
             recognizer.resolved_model_path,
             recognizer.load_error,
         )
@@ -78,15 +83,17 @@ def verify_internal_api_key(
         )
 
 
-@app.get('/health')
-def health():
+def _build_diagnostics_payload() -> dict:
     return {
-        'status': 'ok' if recognizer.model_loaded else 'degraded',
         'modelLoaded': recognizer.model_loaded,
         'modelName': settings.insightface_model_name,
         'modelVersion': settings.insightface_model_version,
         'modelPath': recognizer.resolved_model_path,
+        'modelExists': recognizer.model_file_exists,
+        'modelReadable': recognizer.model_file_readable,
         'detectorPath': recognizer.resolved_detector_path,
+        'detectorExists': recognizer.detector_file_exists,
+        'detectorReadable': recognizer.detector_file_readable,
         'detectorType': 'mediapipe_face_landmarker',
         'embeddingDim': recognizer.embedding_dim,
         'licenseVerified': recognizer.license_verified,
@@ -95,21 +102,20 @@ def health():
     }
 
 
+@app.get('/health')
+def health():
+    return {
+        'status': 'ok' if recognizer.model_loaded else 'degraded',
+        **_build_diagnostics_payload(),
+    }
+
+
 @app.get('/ready')
 def ready():
     payload = {
         'ready': recognizer.model_loaded,
         'status': 'ready' if recognizer.model_loaded else 'not_ready',
-        'modelLoaded': recognizer.model_loaded,
-        'modelName': settings.insightface_model_name,
-        'modelVersion': settings.insightface_model_version,
-        'modelPath': recognizer.resolved_model_path,
-        'detectorPath': recognizer.resolved_detector_path,
-        'detectorType': 'mediapipe_face_landmarker',
-        'embeddingDim': recognizer.embedding_dim,
-        'licenseVerified': recognizer.license_verified,
-        'sha256Verified': recognizer.sha256_verified,
-        'error': recognizer.load_error,
+        **_build_diagnostics_payload(),
     }
     if not recognizer.model_loaded:
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)

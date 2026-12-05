@@ -106,6 +106,10 @@ class InsightFaceRecognizer:
         self.license_verified = False
         self.license_summary: str = 'unverified'
         self.sha256_verified = False
+        self.model_file_exists = False
+        self.model_file_readable = False
+        self.detector_file_exists = False
+        self.detector_file_readable = False
         self.detector: Optional[MediaPipeFaceDetector] = None
         self.rec_session = None
         self.rec_input_name: Optional[str] = None
@@ -140,16 +144,28 @@ class InsightFaceRecognizer:
             )
 
         rec_path = os.path.join(model_dir, REQUIRED_AURAFACE_RECOGNITION_FILE)
-        if not os.path.isfile(rec_path) or os.path.getsize(rec_path) == 0:
+        self.model_file_exists = os.path.isfile(rec_path)
+        self.model_file_readable = self.model_file_exists and os.access(rec_path, os.R_OK)
+        if not self.model_file_exists or os.path.getsize(rec_path) == 0:
             raise FileNotFoundError(
                 f'Missing required AuraFace recognition model "{REQUIRED_AURAFACE_RECOGNITION_FILE}" '
                 f'in MODEL_PATH "{model_dir}".'
             )
+        if not self.model_file_readable:
+            raise PermissionError(
+                f'AuraFace recognition model "{rec_path}" exists but is not readable.'
+            )
 
-        if not os.path.isfile(detector_path) or os.path.getsize(detector_path) == 0:
+        self.detector_file_exists = os.path.isfile(detector_path)
+        self.detector_file_readable = self.detector_file_exists and os.access(detector_path, os.R_OK)
+        if not self.detector_file_exists or os.path.getsize(detector_path) == 0:
             raise FileNotFoundError(
                 f'Missing MediaPipe FaceLandmarker model "{REQUIRED_MEDIAPIPE_DETECTOR_FILE}" at '
                 f'"{detector_path}". Place face_landmarker.task in "{model_dir}" or set DETECTOR_MODEL_PATH.'
+            )
+        if not self.detector_file_readable:
+            raise PermissionError(
+                f'MediaPipe detector model "{detector_path}" exists but is not readable.'
             )
 
         license_path = os.path.join(model_dir, 'LICENSE.md')
@@ -230,6 +246,10 @@ class InsightFaceRecognizer:
                 f'Invalid AuraFace ONNX input structure in {os.path.basename(rec_path)}: '
                 f'{[(i.name, i.shape) for i in rec_inputs]}'
             )
+        if getattr(rec_inputs[0], 'type', 'tensor(float)') != 'tensor(float)':
+            raise ValueError(
+                f'AuraFace ONNX input type must be tensor(float), got {rec_inputs[0].type}'
+            )
 
         in_shape = rec_inputs[0].shape
         if (in_shape[1] not in (3, None, 'None') and not isinstance(in_shape[1], str)) or (
@@ -244,16 +264,22 @@ class InsightFaceRecognizer:
                 f'Invalid AuraFace ONNX output structure in {os.path.basename(rec_path)}: '
                 f'{[(o.name, o.shape) for o in rec_outputs]}'
             )
+        if getattr(rec_outputs[0], 'type', 'tensor(float)') != 'tensor(float)':
+            raise ValueError(
+                f'AuraFace ONNX output type must be tensor(float), got {rec_outputs[0].type}'
+            )
 
         in_name = rec_inputs[0].name
         out_name = rec_outputs[0].name
-        dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
-        out = rec_sess.run([out_name], {in_name: dummy})[0]
+        probe_tensor = preprocess_arcface_input(np.full((112, 112, 3), 127, dtype=np.uint8))
+        out = rec_sess.run([out_name], {in_name: probe_tensor})[0]
         if out.ndim != 2 or out.shape[1] != expected_embedding_dim:
             raise ValueError(
                 f'Unexpected AuraFace embedding output shape {tuple(out.shape)}; '
                 f'expected (1, {expected_embedding_dim})'
             )
+        if not np.all(np.isfinite(out)) or float(np.linalg.norm(out[0])) < 1e-6:
+            raise ValueError('AuraFace ONNX validation forward pass returned zero or non-finite embedding')
         return rec_sess, in_name, out_name, int(out.shape[1])
 
     def startup_load(self) -> None:
@@ -274,6 +300,10 @@ class InsightFaceRecognizer:
         self.model_loaded = False
         self.license_verified = False
         self.sha256_verified = False
+        self.model_file_exists = False
+        self.model_file_readable = False
+        self.detector_file_exists = False
+        self.detector_file_readable = False
         self.embedding_dim = None
 
         try:
