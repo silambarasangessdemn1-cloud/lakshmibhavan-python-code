@@ -6,7 +6,9 @@ from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 
+from app.alignment import align_face_for_arcface, preprocess_arcface_input
 from app.config import Settings
+from app.detector import extract_five_point_landmarks
 from app.main import app, recognizer
 from app.recognizer import InsightFaceRecognizer, match_probe_against_candidates, normalize_l2
 from app.schemas import CandidateEmbedding, PassiveLivenessReport, QualityReport
@@ -191,15 +193,58 @@ class RecognitionServiceTests(unittest.TestCase):
             self.assertFalse(r2.model_loaded)
             self.assertIn('disallowed', (r2.load_error or '').lower())
 
-            # Rejects missing Apache-2.0 LICENSE.md
+            # Rejects missing Apache-2.0 LICENSE.md (without requiring scrfd_10g_bnkps.onnx)
             os.makedirs(missing_dir, exist_ok=True)
-            for fname in ('scrfd_10g_bnkps.onnx', 'glintr100.onnx'):
+            for fname in ('glintr100.onnx', 'face_landmarker.task'):
                 with open(os.path.join(missing_dir, fname), 'wb') as f:
                     f.write(b'placeholder')
             r3 = InsightFaceRecognizer(Settings(model_path=missing_dir))
             r3.startup_load()
             self.assertFalse(r3.model_loaded)
             self.assertIn('LICENSE.md', r3.load_error or '')
+            self.assertNotIn('scrfd_10g_bnkps.onnx', r3.load_error or '')
+
+            # Rejects SHA-256 mismatch when commercial LICENSE.md is present
+            with open(os.path.join(missing_dir, 'LICENSE.md'), 'w', encoding='utf-8') as f:
+                f.write('Apache License\nVersion 2.0')
+            r4 = InsightFaceRecognizer(Settings(model_path=missing_dir))
+            r4.startup_load()
+            self.assertFalse(r4.model_loaded)
+            self.assertIn('SHA-256 mismatch', r4.load_error or '')
+
+    def test_five_point_alignment_and_arcface_preprocessing(self):
+        class _Pt:
+            def __init__(self, x, y, presence=0.95):
+                self.x = x
+                self.y = y
+                self.presence = presence
+
+        # Build synthetic 478 normalized landmarks matching a centered 200x200 face inside 400x400 image
+        lms = [_Pt(0.5, 0.5) for _ in range(478)]
+        lms[10] = _Pt(0.5, 0.25)   # forehead top
+        lms[152] = _Pt(0.5, 0.75)  # chin bottom
+        lms[234] = _Pt(0.25, 0.5)  # left cheek
+        lms[454] = _Pt(0.75, 0.5)  # right cheek
+        lms[468] = _Pt(0.41, 0.43)  # viewer-left eye center
+        lms[473] = _Pt(0.59, 0.43)  # viewer-right eye center
+        lms[1] = _Pt(0.50, 0.53)    # nose tip
+        lms[61] = _Pt(0.43, 0.63)   # viewer-left mouth corner
+        lms[291] = _Pt(0.57, 0.63)  # viewer-right mouth corner
+
+        bbox, kps, det_score = extract_five_point_landmarks(lms, image_width=400, image_height=400)
+        self.assertEqual(bbox, (100, 100, 300, 300))
+        self.assertEqual(kps.shape, (5, 2))
+        self.assertGreaterEqual(det_score, 0.9)
+
+        dummy_bgr = np.full((400, 400, 3), 255, dtype=np.uint8)
+        aligned_bgr, matrix = align_face_for_arcface(dummy_bgr, kps)
+        self.assertEqual(aligned_bgr.shape, (112, 112, 3))
+        self.assertEqual(matrix.shape, (2, 3))
+
+        tensor = preprocess_arcface_input(aligned_bgr)
+        self.assertEqual(tensor.shape, (1, 3, 112, 112))
+        self.assertEqual(tensor.dtype, np.float32)
+        self.assertAlmostEqual(float(tensor.max()), 1.0, places=3)
 
 
 if __name__ == '__main__':

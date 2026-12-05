@@ -27,11 +27,13 @@ async def lifespan(_app: FastAPI):
     recognizer.startup_load()
     if recognizer.model_loaded:
         logger.info(
-            'AuraFace model loaded successfully: model=%s v%s path=%s embeddingDim=%s license=%s',
+            'AuraFace + MediaPipe loaded successfully: model=%s v%s modelPath=%s detectorPath=%s embeddingDim=%s sha256Verified=%s license=%s',
             settings.insightface_model_name,
             settings.insightface_model_version,
             recognizer.resolved_model_path,
+            recognizer.resolved_detector_path,
             recognizer.embedding_dim,
+            recognizer.sha256_verified,
             recognizer.license_summary,
         )
     else:
@@ -84,8 +86,11 @@ def health():
         'modelName': settings.insightface_model_name,
         'modelVersion': settings.insightface_model_version,
         'modelPath': recognizer.resolved_model_path,
+        'detectorPath': recognizer.resolved_detector_path,
+        'detectorType': 'mediapipe_face_landmarker',
         'embeddingDim': recognizer.embedding_dim,
         'licenseVerified': recognizer.license_verified,
+        'sha256Verified': recognizer.sha256_verified,
         'error': recognizer.load_error,
     }
 
@@ -99,8 +104,11 @@ def ready():
         'modelName': settings.insightface_model_name,
         'modelVersion': settings.insightface_model_version,
         'modelPath': recognizer.resolved_model_path,
+        'detectorPath': recognizer.resolved_detector_path,
+        'detectorType': 'mediapipe_face_landmarker',
         'embeddingDim': recognizer.embedding_dim,
         'licenseVerified': recognizer.license_verified,
+        'sha256Verified': recognizer.sha256_verified,
         'error': recognizer.load_error,
     }
     if not recognizer.model_loaded:

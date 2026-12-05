@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: lakshmibhavan-python-code
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    healthCheckPath: /health
+    disk:
+      name: aurafacemodels
+      mountPath: /var/data/models
+      sizeGB: 2
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: MODEL_PATH
+        value: /var/data/models/auraface-v1
+      - key: INSIGHTFACE_MODEL_NAME
+        value: auraface-v1
+      - key: INSIGHTFACE_MODEL_VERSION
+        value: "1.0"
+      - key: EXPECTED_EMBEDDING_DIM
+        value: "512"
+      - key: MIN_DETECTION_CONFIDENCE
+        value: "0.5"
+      - key: REQUIRE_COMMERCIAL_LICENSE
+        value: "true"
+      - key: VERIFY_MODEL_SHA256
+        value: "true"
+      - key: AURAFACE_ONNX_SHA256
+        value: a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60
+      - key: MEDIAPIPE_TASK_SHA256
+        value: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+      - key: ALLOW_PRETRAINED_AUTO_DOWNLOAD
+        value: "false"
+      - key: RECOGNITION_API_KEY
+        sync: false

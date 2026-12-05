@@ -9,4 +9,5 @@ models/
 **/models/
 *.onnx
 *.onnx.data
+*.task
 .pytest_cache/

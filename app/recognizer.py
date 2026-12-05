@@ -1,13 +1,16 @@
 import base64
 import binascii
 import gc
+import hashlib
 import logging
 import os
 from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+from app.alignment import align_face_for_arcface, preprocess_arcface_input
 from app.config import Settings
+from app.detector import DetectedFace, MediaPipeFaceDetector
 from app.liveness import evaluate_face_quality, evaluate_passive_liveness
 from app.schemas import (
     CandidateEmbedding,
@@ -20,7 +23,8 @@ from app.schemas import (
 
 logger = logging.getLogger('face-recognition-service')
 
-REQUIRED_AURAFACE_FILES = ('scrfd_10g_bnkps.onnx', 'glintr100.onnx')
+REQUIRED_AURAFACE_RECOGNITION_FILE = 'glintr100.onnx'
+REQUIRED_MEDIAPIPE_DETECTOR_FILE = 'face_landmarker.task'
 RESTRICTED_INSIGHTFACE_PACKS = frozenset(
     {'buffalo_l', 'buffalo_m', 'buffalo_s', 'buffalo_sc', 'antelopev2'}
 )
@@ -29,29 +33,12 @@ RESTRICTED_PACK_FILENAMES = frozenset(
 )
 
 
-class _AuraFacePipeline:
-    """Direct single-directory detector + recognizer pipeline bypassing FaceAnalysis root/models nesting."""
-
-    def __init__(self, det_model, rec_model):
-        self.det_model = det_model
-        self.rec_model = rec_model
-
-    def get(self, img: np.ndarray, max_num: int = 0) -> List[object]:
-        from insightface.app.common import Face
-
-        bboxes, kpss = self.det_model.detect(img, max_num=max_num, metric='default')
-        if bboxes is None or bboxes.shape[0] == 0:
-            return []
-
-        faces: List[object] = []
-        for i in range(bboxes.shape[0]):
-            bbox = bboxes[i, 0:4]
-            det_score = float(bboxes[i, 4])
-            kps = kpss[i] if kpss is not None else None
-            face = Face(bbox=bbox, kps=kps, det_score=det_score)
-            self.rec_model.get(img, face)
-            faces.append(face)
-        return faces
+def compute_file_sha256(file_path: str) -> str:
+    h = hashlib.sha256()
+    with open(file_path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 def decode_base64_image(image_b64: str, max_bytes: int) -> np.ndarray:
@@ -63,7 +50,6 @@ def decode_base64_image(image_b64: str, max_bytes: int) -> np.ndarray:
             raise ValueError('Invalid data URL format')
         raw_b64 = raw_b64[comma_idx + 1 :]
 
-    # Quick upper-bound check before allocation
     if len(raw_b64) > (max_bytes * 4) // 3 + 128:
         raise ValueError('Image exceeds maximum allowed size')
 
@@ -99,9 +85,12 @@ def normalize_l2(vec: np.ndarray) -> np.ndarray:
 
 class InsightFaceRecognizer:
     """
-    Wraps AuraFace-v1 ONNX detection and recognition loading directly from MODEL_PATH.
-    Loaded once at service startup; enforces commercial license verification and schema validation.
-    Never downloads weights automatically and never falls back to buffalo_l/buffalo_s.
+    Decoupled Apache-2.0 recognition pipeline:
+      1. Detection + 5-point landmarks via local MediaPipe FaceLandmarker (.task, Apache-2.0)
+      2. Similarity face alignment + [-1, 1] RGB preprocessing (112x112)
+      3. Embedding extraction via AuraFace-v1 glintr100.onnx (Apache-2.0) in ONNX Runtime
+
+    Does not depend on scrfd_10g_bnkps.onnx or non-commercial InsightFace packs.
     """
 
     def __init__(self, settings: Settings):
@@ -109,99 +98,37 @@ class InsightFaceRecognizer:
         self.model_loaded = False
         self.load_error: Optional[str] = None
         self.resolved_model_path = os.path.abspath(settings.model_path)
+        self.resolved_detector_path = os.path.abspath(
+            settings.detector_model_path
+            or os.path.join(self.resolved_model_path, REQUIRED_MEDIAPIPE_DETECTOR_FILE)
+        )
         self.embedding_dim: Optional[int] = None
         self.license_verified = False
         self.license_summary: str = 'unverified'
-        self.app = None
+        self.sha256_verified = False
+        self.detector: Optional[MediaPipeFaceDetector] = None
+        self.rec_session = None
+        self.rec_input_name: Optional[str] = None
+        self.rec_output_name: Optional[str] = None
 
-    @staticmethod
-    def _validate_onnx_models(
-        det_path: str,
-        rec_path: str,
-        expected_embedding_dim: int,
-        ort_opts,
-    ) -> int:
-        import onnxruntime as ort
-
-        det_sess = ort.InferenceSession(
-            det_path,
-            sess_options=ort_opts,
-            providers=['CPUExecutionProvider'],
-        )
-        det_inputs = det_sess.get_inputs()
-        det_outputs = det_sess.get_outputs()
-        if len(det_inputs) != 1 or len(det_inputs[0].shape) != 4:
-            raise ValueError(
-                f'Invalid detection ONNX input structure in {os.path.basename(det_path)}: '
-                f'{[(i.name, i.shape) for i in det_inputs]}'
-            )
-        if det_inputs[0].shape[1] not in (3, None, 'None') and not isinstance(det_inputs[0].shape[1], str):
-            raise ValueError(
-                f'Unexpected detection channel count in {os.path.basename(det_path)}: {det_inputs[0].shape}'
-            )
-        if len(det_outputs) < 6:
-            raise ValueError(
-                f'Invalid SCRFD detection output count in {os.path.basename(det_path)}: '
-                f'expected >= 6, found {len(det_outputs)}'
-            )
-        del det_sess
-
-        rec_sess = ort.InferenceSession(
-            rec_path,
-            sess_options=ort_opts,
-            providers=['CPUExecutionProvider'],
-        )
-        rec_inputs = rec_sess.get_inputs()
-        rec_outputs = rec_sess.get_outputs()
-        if len(rec_inputs) != 1 or len(rec_inputs[0].shape) != 4:
-            raise ValueError(
-                f'Invalid recognition ONNX input structure in {os.path.basename(rec_path)}: '
-                f'{[(i.name, i.shape) for i in rec_inputs]}'
-            )
-        in_shape = rec_inputs[0].shape
-        if (in_shape[1] not in (3, None, 'None') and not isinstance(in_shape[1], str)) or (
-            in_shape[2] not in (112, None, 'None') and not isinstance(in_shape[2], str)
-        ) or (in_shape[3] not in (112, None, 'None') and not isinstance(in_shape[3], str)):
-            raise ValueError(
-                f'AuraFace recognition input must accept [N, 3, 112, 112], got {in_shape}'
-            )
-
-        if len(rec_outputs) != 1 or len(rec_outputs[0].shape) != 2:
-            raise ValueError(
-                f'Invalid recognition ONNX output structure in {os.path.basename(rec_path)}: '
-                f'{[(o.name, o.shape) for o in rec_outputs]}'
-            )
-
-        dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
-        out = rec_sess.run([rec_outputs[0].name], {rec_inputs[0].name: dummy})[0]
-        if out.ndim != 2 or out.shape[1] != expected_embedding_dim:
-            raise ValueError(
-                f'Unexpected AuraFace embedding output shape {tuple(out.shape)}; '
-                f'expected (1, {expected_embedding_dim})'
-            )
-        actual_dim = int(out.shape[1])
-        del rec_sess
-        return actual_dim
-
-    def _verify_license_and_files(self, model_dir: str) -> Tuple[str, str]:
+    def _resolve_and_verify_files(self, model_dir: str, detector_path: str) -> Tuple[str, str]:
         model_name_norm = self.settings.insightface_model_name.strip().lower()
         if model_name_norm in RESTRICTED_INSIGHTFACE_PACKS:
             raise ValueError(
                 f'Model "{self.settings.insightface_model_name}" is disallowed. '
                 f'Non-commercial packs (buffalo_l/buffalo_s/antelopev2) are disabled; '
-                f'use AuraFace-v1 (Apache-2.0) at MODEL_PATH.'
+                f'use AuraFace-v1 (Apache-2.0) glintr100.onnx at MODEL_PATH.'
             )
         if self.settings.allow_pretrained_auto_download:
             raise ValueError(
                 'ALLOW_PRETRAINED_AUTO_DOWNLOAD must remain false. '
-                'Supply verified AuraFace-v1 ONNX files directly in MODEL_PATH.'
+                'Supply verified AuraFace-v1 and MediaPipe model files locally in MODEL_PATH.'
             )
 
         if not os.path.isdir(model_dir):
             raise FileNotFoundError(
                 f'MODEL_PATH directory does not exist: "{model_dir}". '
-                f'Mount or place AuraFace-v1 files ({", ".join(REQUIRED_AURAFACE_FILES)}, LICENSE.md) '
-                f'directly inside "{model_dir}".'
+                f'Mount or place glintr100.onnx, face_landmarker.task, and LICENSE.md inside "{model_dir}".'
             )
 
         present_entries = set(os.listdir(model_dir))
@@ -209,18 +136,20 @@ class InsightFaceRecognizer:
         if restricted_found:
             raise ValueError(
                 f'Restricted non-commercial InsightFace ONNX file(s) detected in "{model_dir}": '
-                f'{restricted_found}. Only AuraFace-v1 weights are permitted.'
+                f'{restricted_found}. Only AuraFace-v1 glintr100.onnx is permitted.'
             )
 
-        missing_files = [
-            f for f in REQUIRED_AURAFACE_FILES
-            if not os.path.isfile(os.path.join(model_dir, f))
-            or os.path.getsize(os.path.join(model_dir, f)) == 0
-        ]
-        if missing_files:
+        rec_path = os.path.join(model_dir, REQUIRED_AURAFACE_RECOGNITION_FILE)
+        if not os.path.isfile(rec_path) or os.path.getsize(rec_path) == 0:
             raise FileNotFoundError(
-                f'Missing required AuraFace ONNX file(s) in MODEL_PATH "{model_dir}": {missing_files}. '
-                f'Expected files directly in "{model_dir}": {", ".join(REQUIRED_AURAFACE_FILES)}.'
+                f'Missing required AuraFace recognition model "{REQUIRED_AURAFACE_RECOGNITION_FILE}" '
+                f'in MODEL_PATH "{model_dir}".'
+            )
+
+        if not os.path.isfile(detector_path) or os.path.getsize(detector_path) == 0:
+            raise FileNotFoundError(
+                f'Missing MediaPipe FaceLandmarker model "{REQUIRED_MEDIAPIPE_DETECTOR_FILE}" at '
+                f'"{detector_path}". Place face_landmarker.task in "{model_dir}" or set DETECTOR_MODEL_PATH.'
             )
 
         license_path = os.path.join(model_dir, 'LICENSE.md')
@@ -229,7 +158,7 @@ class InsightFaceRecognizer:
                 license_text = lf.read(16384)
             if 'Apache License' in license_text and '2.0' in license_text:
                 self.license_verified = True
-                self.license_summary = 'Apache-2.0 (LICENSE.md verified)'
+                self.license_summary = 'Apache-2.0 (AuraFace LICENSE.md + MediaPipe Apache-2.0)'
             elif self.settings.require_commercial_license:
                 raise ValueError(
                     f'License check failed for "{license_path}": expected Apache License 2.0 text '
@@ -241,88 +170,148 @@ class InsightFaceRecognizer:
         elif self.settings.require_commercial_license:
             raise FileNotFoundError(
                 f'Commercial license verification failed: "LICENSE.md" not found in "{model_dir}". '
-                f'Include Apache-2.0 LICENSE.md from fal/AuraFace-v1 alongside the ONNX weights.'
+                f'Include Apache-2.0 LICENSE.md from fal/AuraFace-v1 alongside glintr100.onnx.'
             )
         else:
             self.license_verified = False
             self.license_summary = 'license-check-disabled'
 
-        return (
-            os.path.join(model_dir, 'scrfd_10g_bnkps.onnx'),
-            os.path.join(model_dir, 'glintr100.onnx'),
+        # Optional SHA-256 integrity checks
+        sha_checks_passed = True
+        if self.settings.verify_model_sha256:
+            expected_onnx = self.settings.auraface_onnx_sha256.strip().lower()
+            if expected_onnx:
+                actual_onnx = compute_file_sha256(rec_path)
+                if actual_onnx != expected_onnx:
+                    raise ValueError(
+                        f'SHA-256 mismatch for "{rec_path}": expected {expected_onnx}, got {actual_onnx}'
+                    )
+            else:
+                sha_checks_passed = False
+
+            expected_task = self.settings.mediapipe_task_sha256.strip().lower()
+            if expected_task:
+                actual_task = compute_file_sha256(detector_path)
+                if actual_task != expected_task:
+                    raise ValueError(
+                        f'SHA-256 mismatch for "{detector_path}": expected {expected_task}, got {actual_task}'
+                    )
+            else:
+                sha_checks_passed = False
+        else:
+            sha_checks_passed = False
+
+        self.sha256_verified = sha_checks_passed
+        return rec_path, detector_path
+
+    @staticmethod
+    def _load_and_validate_recognition_session(
+        rec_path: str,
+        expected_embedding_dim: int,
+    ):
+        import onnxruntime as ort
+
+        ort.set_default_logger_severity(3)
+        ort_opts = ort.SessionOptions()
+        ort_opts.intra_op_num_threads = 1
+        ort_opts.inter_op_num_threads = 1
+        ort_opts.enable_cpu_mem_arena = False
+        ort_opts.enable_mem_pattern = False
+
+        rec_sess = ort.InferenceSession(
+            rec_path,
+            sess_options=ort_opts,
+            providers=['CPUExecutionProvider'],
         )
+        rec_inputs = rec_sess.get_inputs()
+        rec_outputs = rec_sess.get_outputs()
+        if len(rec_inputs) != 1 or len(rec_inputs[0].shape) != 4:
+            raise ValueError(
+                f'Invalid AuraFace ONNX input structure in {os.path.basename(rec_path)}: '
+                f'{[(i.name, i.shape) for i in rec_inputs]}'
+            )
+
+        in_shape = rec_inputs[0].shape
+        if (in_shape[1] not in (3, None, 'None') and not isinstance(in_shape[1], str)) or (
+            in_shape[2] not in (112, None, 'None') and not isinstance(in_shape[2], str)
+        ) or (in_shape[3] not in (112, None, 'None') and not isinstance(in_shape[3], str)):
+            raise ValueError(
+                f'AuraFace recognition input must accept [N, 3, 112, 112], got {in_shape}'
+            )
+
+        if len(rec_outputs) != 1 or len(rec_outputs[0].shape) != 2:
+            raise ValueError(
+                f'Invalid AuraFace ONNX output structure in {os.path.basename(rec_path)}: '
+                f'{[(o.name, o.shape) for o in rec_outputs]}'
+            )
+
+        in_name = rec_inputs[0].name
+        out_name = rec_outputs[0].name
+        dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
+        out = rec_sess.run([out_name], {in_name: dummy})[0]
+        if out.ndim != 2 or out.shape[1] != expected_embedding_dim:
+            raise ValueError(
+                f'Unexpected AuraFace embedding output shape {tuple(out.shape)}; '
+                f'expected (1, {expected_embedding_dim})'
+            )
+        return rec_sess, in_name, out_name, int(out.shape[1])
 
     def startup_load(self) -> None:
         model_dir = os.path.abspath(self.settings.model_path)
+        detector_path = os.path.abspath(
+            self.settings.detector_model_path
+            or os.path.join(model_dir, REQUIRED_MEDIAPIPE_DETECTOR_FILE)
+        )
         self.resolved_model_path = model_dir
+        self.resolved_detector_path = detector_path
+
+        if self.detector is not None:
+            self.detector.close()
+            self.detector = None
+        self.rec_session = None
+        self.rec_input_name = None
+        self.rec_output_name = None
         self.model_loaded = False
         self.license_verified = False
+        self.sha256_verified = False
         self.embedding_dim = None
-        self.app = None
 
         try:
-            det_path, rec_path = self._verify_license_and_files(model_dir)
+            rec_path, verified_det_path = self._resolve_and_verify_files(model_dir, detector_path)
 
-            import onnxruntime as ort
-            from insightface import model_zoo
-
-            ort.set_default_logger_severity(3)
-            ort_opts = ort.SessionOptions()
-            ort_opts.intra_op_num_threads = 1
-            ort_opts.inter_op_num_threads = 1
-            ort_opts.enable_cpu_mem_arena = False
-            ort_opts.enable_mem_pattern = False
-
-            actual_dim = self._validate_onnx_models(
-                det_path=det_path,
+            detector = MediaPipeFaceDetector(
+                task_model_path=verified_det_path,
+                min_confidence=self.settings.min_detection_confidence,
+                max_faces=5,
+            )
+            rec_sess, in_name, out_name, actual_dim = self._load_and_validate_recognition_session(
                 rec_path=rec_path,
                 expected_embedding_dim=self.settings.expected_embedding_dim,
-                ort_opts=ort_opts,
             )
-
-            det_model = model_zoo.get_model(
-                det_path,
-                sess_options=ort_opts,
-                providers=['CPUExecutionProvider'],
-            )
-            rec_model = model_zoo.get_model(
-                rec_path,
-                sess_options=ort_opts,
-                providers=['CPUExecutionProvider'],
-            )
-            if det_model is None or rec_model is None:
-                raise RuntimeError('InsightFace model_zoo.get_model returned None for AuraFace ONNX.')
-            if getattr(det_model, 'taskname', '') != 'detection':
-                raise ValueError(
-                    f'Expected scrfd_10g_bnkps.onnx taskname="detection", got "{getattr(det_model, "taskname", "")}"'
-                )
-            if getattr(rec_model, 'taskname', '') != 'recognition':
-                raise ValueError(
-                    f'Expected glintr100.onnx taskname="recognition", got "{getattr(rec_model, "taskname", "")}"'
-                )
-
-            det_model.prepare(
-                ctx_id=-1,
-                input_size=(self.settings.insightface_det_size, self.settings.insightface_det_size),
-                det_thresh=0.5,
-            )
-            rec_model.prepare(ctx_id=-1)
             gc.collect()
 
-            self.app = _AuraFacePipeline(det_model=det_model, rec_model=rec_model)
+            self.detector = detector
+            self.rec_session = rec_sess
+            self.rec_input_name = in_name
+            self.rec_output_name = out_name
             self.embedding_dim = actual_dim
             self.model_loaded = True
             self.load_error = None
         except Exception as exc:
-            self.app = None
+            self.detector = None
+            self.rec_session = None
+            self.rec_input_name = None
+            self.rec_output_name = None
             self.model_loaded = False
-            self.load_error = f'Failed to load AuraFace model from "{model_dir}": {exc}'
+            self.load_error = f'Failed to load AuraFace + MediaPipe from "{model_dir}": {exc}'
 
-    def _detect_single_face(self, image_bgr: np.ndarray) -> Tuple[Optional[object], QualityReport, PassiveLivenessReport]:
-        if not self.model_loaded or self.app is None:
+    def _detect_single_face(
+        self, image_bgr: np.ndarray
+    ) -> Tuple[Optional[DetectedFace], QualityReport, PassiveLivenessReport]:
+        if not self.model_loaded or self.detector is None or self.rec_session is None:
             raise RuntimeError(self.load_error or 'Face recognition model is not loaded')
 
-        faces = self.app.get(image_bgr)
+        faces = self.detector.detect(image_bgr)
         face_count = len(faces) if faces else 0
 
         if face_count == 0:
@@ -370,14 +359,10 @@ class InsightFaceRecognizer:
             )
 
         face = faces[0]
-        box_raw = face.bbox.astype(int).tolist()
-        bbox = (int(box_raw[0]), int(box_raw[1]), int(box_raw[2]), int(box_raw[3]))
-        det_score = float(getattr(face, 'det_score', 1.0))
-
         quality = evaluate_face_quality(
             image_bgr=image_bgr,
-            bbox=bbox,
-            det_score=det_score,
+            bbox=face.bbox,
+            det_score=face.det_score,
             face_count=1,
             min_face_size_px=self.settings.min_face_size_px,
             min_sharpness=self.settings.min_sharpness_laplacian,
@@ -386,10 +371,21 @@ class InsightFaceRecognizer:
         )
         liveness = evaluate_passive_liveness(
             image_bgr=image_bgr,
-            bbox=bbox,
+            bbox=face.bbox,
             min_score=self.settings.min_passive_liveness_score,
         )
         return face, quality, liveness
+
+    def extract_embedding(self, image_bgr: np.ndarray, face: DetectedFace) -> np.ndarray:
+        if not self.model_loaded or self.rec_session is None:
+            raise RuntimeError(self.load_error or 'Face recognition model is not loaded')
+
+        aligned_bgr, _ = align_face_for_arcface(image_bgr, face.kps, output_size=(112, 112))
+        blob = preprocess_arcface_input(aligned_bgr)
+        raw = self.rec_session.run([self.rec_output_name], {self.rec_input_name: blob})[0]
+        if raw is None or raw.ndim != 2 or raw.shape[0] < 1:
+            raise ValueError('AuraFace ONNX returned empty embedding output')
+        return normalize_l2(np.asarray(raw[0], dtype=np.float32))
 
     def enroll(self, employee_id: str, image_b64: str) -> EnrollResponse:
         image_bgr = decode_base64_image(image_b64, self.settings.max_image_size)
@@ -402,13 +398,7 @@ class InsightFaceRecognizer:
         if not liveness.passed:
             raise ValueError(liveness.reason or 'Presentation-attack check rejected image')
 
-        raw_emb = getattr(face, 'normed_embedding', None)
-        if raw_emb is None:
-            raw_emb = getattr(face, 'embedding', None)
-        if raw_emb is None:
-            raise ValueError('Model did not produce a face embedding')
-
-        embedding = normalize_l2(np.asarray(raw_emb, dtype=np.float32))
+        embedding = self.extract_embedding(image_bgr, face)
         emb_list = [round(float(x), 6) for x in embedding.tolist()]
 
         return EnrollResponse(
@@ -462,10 +452,9 @@ class InsightFaceRecognizer:
                 liveness=liveness,
             )
 
-        raw_emb = getattr(face, 'normed_embedding', None)
-        if raw_emb is None:
-            raw_emb = getattr(face, 'embedding', None)
-        if raw_emb is None:
+        try:
+            probe = self.extract_embedding(image_bgr, face)
+        except Exception:
             return RecognizeResponse(
                 matched=False,
                 thresholdUsed=threshold,
@@ -476,7 +465,6 @@ class InsightFaceRecognizer:
                 liveness=liveness,
             )
 
-        probe = normalize_l2(np.asarray(raw_emb, dtype=np.float32))
         return match_probe_against_candidates(
             probe=probe,
             candidates=req.candidates,
@@ -503,7 +491,6 @@ def match_probe_against_candidates(
 ) -> RecognizeResponse:
     """
     Matches a L2-normalized probe embedding against authorized employee template vectors via cosine similarity.
-    Separated as a pure helper so cosine ranking, ambiguity margins, and thresholds are unit-testable directly.
     """
     probe_norm = normalize_l2(probe)
     ranked = []
